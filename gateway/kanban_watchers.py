@@ -10,6 +10,7 @@ in ``kanban_watchers_common``.
 from __future__ import annotations
 
 import asyncio
+import functools
 import os
 import time
 from pathlib import Path
@@ -29,6 +30,7 @@ from gateway.kanban_watchers_dispatcher import (
     _KanbanDispatcher,
     _log_spawn_results,
     _resolve_dispatcher_settings,
+    escalate_dispatcher_stuck,
 )
 
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
@@ -245,6 +247,10 @@ class GatewayKanbanWatchersMixin:
         _load_config, _kb, kanban_cfg = boot
         settings = _resolve_dispatcher_settings(kanban_cfg, _kb)
         interval = settings.interval
+        # Optional: route the stuck-dispatcher alert card to a specific
+        # profile instead of triage. Unset (default) files it straight into
+        # triage so a human always sees it on the board.
+        stuck_alert_assignee = (kanban_cfg.get("stuck_alert_assignee") or "").strip() or None
 
         # Initial delay so adapters are wired before workers spawn (matches the notifier).
         await asyncio.sleep(5)
@@ -273,6 +279,7 @@ class GatewayKanbanWatchersMixin:
                 # dispatch while paused; running workers finish naturally.
                 if not _kanban_dispatch_allowed():
                     bad_ticks = 0
+                    stuck_slugs = []
                 else:
                     # Re-read the auto-decompose toggle live so disabling it
                     # takes effect on the next tick, not on restart.
@@ -282,7 +289,8 @@ class GatewayKanbanWatchersMixin:
                         await _to_thread_process_service(dispatcher.auto_decompose_tick, _ad_per_tick)
                     results = await _to_thread_process_service(dispatcher.tick_once)
                     any_spawned = _log_spawn_results(results)
-                    ready_pending = await _to_thread_process_service(dispatcher.ready_nonempty)
+                    stuck_slugs = await _to_thread_process_service(dispatcher.stuck_board_slugs)
+                    ready_pending = bool(stuck_slugs)
                     bad_ticks = bad_ticks + 1 if ready_pending and not any_spawned else 0
                 now = int(time.time())
                 if bad_ticks >= _HEALTH_WINDOW and now - last_warn_at >= 300:
@@ -294,6 +302,21 @@ class GatewayKanbanWatchersMixin:
                         bad_ticks,
                     )
                     last_warn_at = now
+                    # Turn the log line into something a human actually sees:
+                    # one triage card per stuck board (#116118 — this used to
+                    # be a log-only warning that nobody was watching).
+                    for slug in stuck_slugs:
+                        card_id = await _to_thread_process_service(
+                            functools.partial(
+                                escalate_dispatcher_stuck, _kb, slug, bad_ticks,
+                                assignee=stuck_alert_assignee,
+                            ),
+                        )
+                        if card_id:
+                            logger.warning(
+                                "kanban dispatcher: filed stuck-dispatcher alert %s "
+                                "for board %s", card_id, slug,
+                            )
             except asyncio.CancelledError:
                 logger.debug("kanban dispatcher: cancelled")
                 self._release_kanban_dispatcher_lock()

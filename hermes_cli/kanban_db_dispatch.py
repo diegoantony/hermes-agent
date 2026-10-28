@@ -54,6 +54,15 @@ _RESPAWN_BLOCKER_RE = re.compile(
     re.IGNORECASE,
 )
 
+# ``task_runs.outcome`` values that represent an actual run failure. Only
+# these may trip ``blocker_auth`` on ``last_failure_error`` text — outcomes
+# like ``blocked``, ``completed``, ``reclaimed``, ``review_requested``,
+# ``changes_requested`` or ``scheduled`` are benign/deliberate and leave a
+# stale failure string behind without meaning "this will fail again" (#116118).
+_RESPAWN_FAILURE_OUTCOMES = frozenset({
+    "crashed", "timed_out", "stale", "gave_up", "spawn_failed", "rate_limited",
+})
+
 # Within this window a completed run counts as "recent proof"; don't re-spawn.
 _RESPAWN_GUARD_SUCCESS_WINDOW = 3600  # 1 hour
 
@@ -1132,12 +1141,18 @@ def check_respawn_guard(
     checked BEFORE ``blocker_auth`` because the requeue stamps a quota-flavored
     ``last_failure_error`` that would otherwise park the task forever — that
     path never increments ``consecutive_failures``), ``"blocker_auth"``
-    (quota/auth pattern; the breaker still trips eventually), then for the
-    ready lane only ``"recent_success"`` (completed run within the window, unless
-    a re-queue event arrived after it — a deliberate re-run) and ``"active_pr"``
-    (PR URL in a recent comment; re-spawning risks a duplicate PR). The review
-    lane skips the last two: they are the *inputs* to a review handoff. Stale /
-    dead claim locks are NOT a guard reason — the reclaim passes own those.
+    (quota/auth pattern; the breaker still trips eventually — but ONLY when
+    the latest *terminated* run itself ended in a failure outcome. A stale
+    ``last_failure_error`` left over from an older failed run must not keep
+    tripping this guard after the task was deliberately returned to the pool
+    by a benign path — dependency promotion, unblock, reclaim, a fresh
+    ``blocked``/``review_requested`` run, etc. — none of which clear the
+    column), then for the ready lane only ``"recent_success"`` (completed run
+    within the window, unless a re-queue event arrived after it — a deliberate
+    re-run) and ``"active_pr"`` (PR URL in a recent comment; re-spawning risks
+    a duplicate PR). The review lane skips the last two: they are the *inputs*
+    to a review handoff. Stale / dead claim locks are NOT a guard reason — the
+    reclaim passes own those.
     """
     row = conn.execute(
         "SELECT last_failure_error FROM tasks WHERE id = ?",
@@ -1170,9 +1185,18 @@ def check_respawn_guard(
         # (spaced by the cooldown) until quota returns or a real run supersedes it.
         return None
 
-    # 2. Quota / auth blocker: retrying immediately will not help.
+    # 2. Quota / auth blocker: retrying immediately will not help. Only trips
+    # when the LATEST terminated run actually failed — a stale
+    # last_failure_error surviving a benign promotion (dependency wait ->
+    # parent done -> promoted, unblock, reclaim, ...) must not re-trap the
+    # task forever just because the regex still matches old text (#116118).
     err = row["last_failure_error"]
-    if err and _RESPAWN_BLOCKER_RE.search(err):
+    if (
+        err
+        and _RESPAWN_BLOCKER_RE.search(err)
+        and latest_run is not None
+        and latest_run["outcome"] in _RESPAWN_FAILURE_OUTCOMES
+    ):
         return "blocker_auth"
 
     # Review-lane spawns stop here: a recent completed run and a fresh PR URL

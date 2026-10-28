@@ -372,6 +372,77 @@ def test_respawn_guard_defers_rate_limited_within_cooldown(
         assert kbd.check_respawn_guard(conn, tid) is None
 
 
+def test_stale_blocker_auth_text_does_not_survive_dependency_promotion(kanban_home):
+    """#116118: rate_limited -> blocked(dependency_wait) -> parent done ->
+    promoted must NOT get stuck in ``blocker_auth`` forever.
+
+    Chain reproduced: run #34 ends ``rate_limited`` and stamps a
+    quota-flavored ``last_failure_error`` (the requeue-ready path, same as
+    the cooldown test above). Run #35 is claimed again but this time the
+    task discovers a real dependency and is routed to ``blocked`` with
+    ``kind='dependency'`` — status -> ``todo``, run outcome -> ``blocked``,
+    event ``dependency_wait``. Neither of those paths clears
+    ``last_failure_error``. Once the parent finishes, ``recompute_ready``
+    promotes the child back to ``ready`` (event ``promoted``). The guard must
+    allow a respawn: the LATEST terminated run (#35) was ``blocked``, not a
+    failure, so the lingering "rate-limited (quota wall)" text must not trip
+    ``blocker_auth`` anymore.
+    """
+    with kbc.connect() as conn:
+        parent = kb.create_task(conn, title="parent", assignee="setup")
+        child = kb.create_task(conn, title="child", assignee="a")
+
+        # Run #34: rate-limited, requeued to ready with the stamped text.
+        kb.claim_task(conn, child)
+        run34 = kb.get_task(conn, child).current_run_id
+        conn.execute(
+            "UPDATE task_runs SET outcome='rate_limited', status='rate_limited', "
+            "ended_at=? WHERE id=?",
+            (1_000, run34),
+        )
+        conn.execute(
+            "UPDATE tasks SET status='ready', current_run_id=NULL, "
+            "claim_lock=NULL, claim_expires=NULL, worker_pid=NULL, "
+            "last_failure_error=? WHERE id=?",
+            ("pid 1 exited rate-limited (quota wall) — requeued", child),
+        )
+        conn.commit()
+
+        # Run #35: claimed again, discovers the real dependency on `parent`
+        # mid-run, and is routed to blocked(dependency_wait) -> status 'todo'.
+        kb.claim_task(conn, child)
+        conn.execute(
+            "INSERT INTO task_links (parent_id, child_id) VALUES (?, ?)",
+            (parent, child),
+        )
+        conn.commit()
+        assert kb.block_task(conn, child, reason="needs parent", kind="dependency")
+        assert kb.get_task(conn, child).status == "todo"
+
+        # Today (pre-fix): the guard is already broken even before promotion —
+        # but the realistic trigger is the dispatcher tick AFTER the parent
+        # closes, so exercise that full path.
+        conn.execute("UPDATE tasks SET status='done' WHERE id=?", (parent,))
+        conn.commit()
+        assert kb.recompute_ready(conn) == 1
+
+        task = kb.get_task(conn, child)
+        assert task.status == "ready"
+        # The stale quota-wall text from run #34 is still there — nothing in
+        # the dependency/promotion path clears it.
+        assert task.last_failure_error and "rate-limited" in task.last_failure_error
+
+        # This is the actual bug: without the fix, check_respawn_guard regex-
+        # matches the stale text and returns "blocker_auth" forever, even
+        # though the latest terminated run (#35) outcome was 'blocked', not
+        # a failure.
+        assert kbd.check_respawn_guard(conn, child) is None, (
+            "stale last_failure_error from a superseded rate-limited run "
+            "must not block a task that was promoted back to ready by "
+            "dependency resolution"
+        )
+
+
 
 
 
