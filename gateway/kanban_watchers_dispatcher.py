@@ -218,21 +218,32 @@ class _KanbanDispatcher:
         review dispatch is on (same gate as the dispatcher): a task waiting
         for a human reviewer is idle, not stuck.
         """
+        return bool(self.stuck_board_slugs())
+
+    def stuck_board_slugs(self) -> list[str]:
+        """Board slugs with a spawnable ready/review task right now.
+
+        Same spawnability rules as :meth:`ready_nonempty`, but collects every
+        matching board instead of short-circuiting on the first — needed so
+        a stuck-dispatcher escalation names the actual board(s) at fault
+        instead of a generic "something, somewhere" (#116118).
+        """
         kbd = _kbd()
         _review_probe = kbd.review_dispatch_enabled()
+        stuck: list[str] = []
         for slug in self._board_slugs():
             conn = None
             try:
                 conn = _kbc().connect(board=slug)
                 if kbd.has_spawnable_ready(conn) or (_review_probe and kbd.has_spawnable_review(conn)):
-                    return True
+                    stuck.append(slug)
             except Exception:
                 continue
             finally:
                 if conn is not None:
                     with contextlib.suppress(Exception):
                         conn.close()
-        return False
+        return stuck
 
     def auto_decompose_tick(self, auto_decompose_per_tick: int) -> int:
         """Auto-decompose up to N triage tasks across all boards into ready workgraphs.
@@ -289,6 +300,71 @@ class _KanbanDispatcher:
         else:
             logger.info("kanban auto-decompose [%s]: %s → single task (no fanout)", slug, tid)
         return 1
+
+
+# A persistent stall produces one escalation card per board per hour, not
+# one per tick — the stuck condition itself re-fires the warning every 5min
+# (see _kanban_dispatcher_watcher), but a human only needs to be told once.
+STUCK_ESCALATION_COOLDOWN_SECONDS = 3600
+
+
+def escalate_dispatcher_stuck(
+    kb: Any, slug: str, bad_ticks: int, *, now: Optional[int] = None,
+    assignee: Optional[str] = None,
+) -> Optional[str]:
+    """Turn a stuck-dispatcher tick run into an actionable kanban card.
+
+    #116118: before this, "kanban dispatcher stuck" and the matching
+    ``stranded_in_ready`` diagnostic only ever produced a log line / a row in
+    `hermes kanban diagnostics` that nobody was polling — a card sat in
+    ``ready`` for 40h with no one alerted. This creates a real triage card
+    (or, when *assignee* is configured, an assigned card) describing the
+    stall, idempotent per board per
+    :data:`STUCK_ESCALATION_COOLDOWN_SECONDS`-second bucket so a persistent
+    stall produces one card per window, not one per tick.
+
+    Returns the escalation task id (new or pre-existing for this bucket), or
+    None if the create itself failed (board unreachable, etc — logged, never
+    raised, so one board's trouble can't break the dispatcher loop for
+    others).
+    """
+    now = int(now if now is not None else time.time())
+    bucket = now // STUCK_ESCALATION_COOLDOWN_SECONDS
+    idempotency_key = f"dispatcher-stuck-{slug}-{bucket}"
+    conn = None
+    try:
+        conn = _kbc().connect(board=slug)
+        return kb.create_task(
+            conn,
+            title=f"ALERT: dispatcher stuck on board '{slug}' ({bad_ticks} ticks, 0 spawns)",
+            body=(
+                f"The embedded kanban dispatcher has had a non-empty ready "
+                f"queue for {bad_ticks} consecutive ticks with zero workers "
+                f"spawned on board '{slug}'.\n\n"
+                "Likely causes: a stale respawn-guard reason on a ready card "
+                "(`last_failure_error` still matching the blocker_auth "
+                "pattern after a benign promotion — see #116118), a broken "
+                "profile (venv / PATH / credentials), or an exhausted "
+                "concurrency cap.\n\n"
+                f"Run `hermes kanban list --status ready --board {slug}` and "
+                f"`hermes kanban diagnostics --board {slug}` to find the "
+                "stuck card(s), then `hermes kanban reclaim <id>` or fix the "
+                "underlying cause."
+            ),
+            assignee=assignee,
+            triage=not assignee,
+            idempotency_key=idempotency_key,
+        )
+    except Exception:
+        logger.exception(
+            "kanban dispatcher: failed to create stuck-dispatcher escalation "
+            "card for board %s", slug,
+        )
+        return None
+    finally:
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
 
 
 def _log_spawn_results(results: Optional[list]) -> bool:
