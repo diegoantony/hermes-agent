@@ -67,6 +67,25 @@ _RESPAWN_BLOCKER_RE = re.compile(
     re.IGNORECASE,
 )
 
+# ``task_runs.outcome`` values exempt from ``blocker_auth`` even when
+# ``last_failure_error`` still matches the quota/auth pattern — the LATEST
+# terminated run must have actually failed for a stale string to mean
+# anything. ``crashed`` is exempt because its persisted error is the
+# worker's raw last output, not a diagnosis, and can contain benign
+# auth-flavored prose (#117097). The rest are benign/deliberate returns to
+# the pool that never clear ``last_failure_error``: without this exemption a
+# stale quota/auth string from an OLDER failed run re-traps the task forever
+# after an unrelated promotion, e.g. rate_limited -> blocked(dependency_wait)
+# -> parent done -> promoted (#116118: t_bf15d604 sat in ``ready`` for 40h
+# this way). A run outcome NOT in this set (including no terminated run at
+# all, i.e. the error was stamped without ``task_runs`` bookkeeping) still
+# trips the guard — unchanged legacy behavior for e.g. ``timed_out``,
+# ``stale``, ``gave_up``, ``spawn_failed``.
+_RESPAWN_BLOCKER_AUTH_EXEMPT_OUTCOMES = frozenset({
+    "crashed", "blocked", "completed", "reclaimed",
+    "review_requested", "changes_requested", "scheduled",
+})
+
 # Within this window a completed run counts as "recent proof"; don't re-spawn.
 _RESPAWN_GUARD_SUCCESS_WINDOW = 3600  # 1 hour
 
@@ -1566,7 +1585,10 @@ def check_respawn_guard(
     checked BEFORE ``blocker_auth`` because the requeue stamps a quota-flavored
     ``last_failure_error`` that would otherwise park the task forever — that
     path never increments ``consecutive_failures``), ``"blocker_auth"``
-    (quota/auth pattern; the breaker still trips eventually), then for the
+    (quota/auth pattern — but ONLY when the LATEST terminated run outcome is
+    itself failure-shaped (see ``_RESPAWN_BLOCKER_AUTH_OUTCOMES``); a stale
+    string surviving a crash (#117097) or a benign return to the pool
+    (#116118) must not re-trap the task forever), then for the
     ready lane only ``"recent_success"`` (completed run within the window, unless
     a re-queue event arrived after it — a deliberate re-run) and ``"active_pr"``
     (PR URL in a recent comment; re-spawning risks a duplicate PR — unless a
@@ -1614,13 +1636,21 @@ def check_respawn_guard(
         # (spaced by the cooldown) until quota returns or a real run supersedes it.
         return None
 
-    # 2. Quota / auth blocker: retrying immediately will not help.  A plain
-    # crash is different: its persisted error includes the worker's last
-    # captured output, which is context rather than a diagnosis and may contain
-    # benign commands such as ``claude auth status`` (#117097).
+    # 2. Quota / auth blocker: retrying immediately will not help. Exempt
+    # when the LATEST terminated run outcome is in
+    # _RESPAWN_BLOCKER_AUTH_EXEMPT_OUTCOMES — a plain crash's persisted error
+    # may contain benign auth-flavored prose (its last captured output, not a
+    # diagnosis — #117097), and a benign/deliberate return to the pool
+    # (blocked, completed, reclaimed, review_requested, changes_requested,
+    # scheduled) never clears a stale quota/auth string from an OLDER failed
+    # run and must not keep re-trapping the task because of it (#116118).
     err = _kb._lossy_text(row["last_failure_error"])
     latest_outcome = latest_run["outcome"] if latest_run is not None else None
-    if err and latest_outcome != "crashed" and _RESPAWN_BLOCKER_RE.search(err):
+    if (
+        err
+        and latest_outcome not in _RESPAWN_BLOCKER_AUTH_EXEMPT_OUTCOMES
+        and _RESPAWN_BLOCKER_RE.search(err)
+    ):
         return "blocker_auth"
 
     # Review-lane spawns stop here: a recent completed run and a fresh PR URL
